@@ -36,6 +36,9 @@ function roomClean(r) {
   if (!ks.length) { delete rooms[r.code]; return false; }
   if (!r.players[r.host]) r.host = ks[0];
   if (r.status === 'countdown' && t >= r.startAt) r.status = 'race';
+  if (r.status === 'race' && r.mode === 'duel' && ks.length < 2) {
+    r.status = 'done'; r.finish = [{ k: ks[0], t: 0 }]; ks.forEach(x => { r.players[x].fin = true; });
+  }
   if (r.status === 'race') {
     const allFin = ks.every(k => r.players[k].fin);
     const firstFin = r.finish.length ? r.finishAt : 0;
@@ -43,13 +46,14 @@ function roomClean(r) {
   }
   return true;
 }
-function roomState(r, k, withAv) {
+function roomState(r, k, withAv, since) {
   return {
-    code: r.code, host: db.users[r.host].name, level: r.level, hc: r.hc, status: r.status, startAt: r.startAt, now: now(),
+    evMax: r.evid || 0, ev: (r.ev || []).filter(e => e.id > (since | 0) && e.from !== db.users[k].name),
+    code: r.code, host: db.users[r.host].name, level: r.level, hc: r.hc, mode: r.mode, status: r.status, startAt: r.startAt, now: now(),
     finish: r.finish.map(x => ({ name: db.users[x.k] ? db.users[x.k].name : '?', t: x.t })),
     players: Object.keys(r.players).map(pk => {
       const pl = r.players[pk], u = db.users[pk];
-      const o = { name: u.name, me: pk === k, x: pl.x, y: pl.y, z: pl.z, f: pl.f, pr: pl.pr, s: pl.s, ac: pl.ac, mv: pl.mv, air: pl.air, fin: pl.fin, t: pl.t };
+      const o = { name: u.name, me: pk === k, x: pl.x, y: pl.y, z: pl.z, f: pl.f, pr: pl.pr, s: pl.s, ac: pl.ac, mv: pl.mv, air: pl.air, vx: pl.vx, vz: pl.vz, fin: pl.fin, t: pl.t, d: pl.d | 0, dn: pl.dn ? 1 : 0, hp: pl.hp === undefined ? 100 : pl.hp, wp: pl.wp | 0 };
       if (withAv) o.avatar = u.avatar || 'e:🙂';
       return o;
     })
@@ -149,8 +153,8 @@ function handle(req, res, body) {
   if (p === '/room/create') {
     const old = myRoom(); if (old) { delete old.players[k]; roomClean(old); }
     const code = genCode();
-    const r = rooms[code] = { code, host: k, level: Math.max(0, Math.min(33, d.level | 0)), hc: !!d.hc, status: 'lobby', startAt: 0, finish: [], finishAt: 0, players: {} };
-    r.players[k] = { seen: now(), x: 0, y: 0, z: 0, f: 0, pr: 0, s: d.s | 0, ac: d.ac | 0 };
+    const r = rooms[code] = { code, host: k, level: Math.max(0, Math.min(33, d.level | 0)), hc: !!d.hc, mode: d.mode === 'duel' ? 'duel' : 'race', status: 'lobby', startAt: 0, finish: [], finishAt: 0, players: {}, ev: [], evid: 0 };
+    r.players[k] = { seen: now(), x: 0, y: 0, z: 0, f: 0, pr: 0, s: d.s | 0, ac: d.ac | 0, d: d.d | 0 };
     return send(res, 200, { code });
   }
   if (p === '/room/join') {
@@ -158,9 +162,9 @@ function handle(req, res, body) {
     if (!r || !roomClean(r)) return fail(res, 'الغرفة غير موجودة');
     if (!r.players[k]) {
       if (r.status !== 'lobby') return fail(res, 'السباق بدأ');
-      if (Object.keys(r.players).length >= 4) return fail(res, 'الغرفة ممتلئة');
+      if (Object.keys(r.players).length >= (r.mode === 'duel' ? 2 : 4)) return fail(res, 'الغرفة ممتلئة');
       const old = myRoom(); if (old) { delete old.players[k]; roomClean(old); }
-      r.players[k] = { seen: now(), x: 0, y: 0, z: 0, f: 0, pr: 0, s: d.s | 0, ac: d.ac | 0 };
+      r.players[k] = { seen: now(), x: 0, y: 0, z: 0, f: 0, pr: 0, s: d.s | 0, ac: d.ac | 0, d: d.d | 0 };
     }
     return send(res, 200, { code: r.code });
   }
@@ -174,12 +178,17 @@ function handle(req, res, body) {
     const f = findByName(d.name || '');
     if (!f || !u.friends.includes(f)) return fail(res, 'لازم يكون صديقك');
     invites[f] = (invites[f] || []).filter(i => i.code !== r.code);
-    invites[f].push({ from: k, code: r.code, level: r.level, hc: r.hc, ts: now() });
+    invites[f].push({ from: k, code: r.code, level: r.level, hc: r.hc, mode: r.mode, ts: now() });
     return send(res, 200, { ok: true });
   }
   if (p === '/room/config') {
-    const r = myRoom(); if (!r || r.host !== k || r.status !== 'lobby') return fail(res, 'ما تقدر');
+    const r = myRoom(); if (!r || r.host !== k || (r.status !== 'lobby' && r.status !== 'done')) return fail(res, 'ما تقدر');
+    if (r.status === 'done') { r.status = 'lobby'; r.finish = []; for (const pk of Object.keys(r.players)) { const q = r.players[pk]; q.fin = false; q.pr = 0; q.hp = 100; q.dn = 0; } }
     r.level = Math.max(0, Math.min(33, d.level | 0)); r.hc = !!d.hc;
+    if (d.mode === 'duel' || d.mode === 'race') {
+      if (d.mode === 'duel' && Object.keys(r.players).length > 2) return fail(res, 'القتال للاعبين فقط');
+      r.mode = d.mode;
+    }
     return send(res, 200, { ok: true });
   }
   if (p === '/room/start') {
@@ -187,30 +196,54 @@ function handle(req, res, body) {
     if (Object.keys(r.players).length < 2) return fail(res, 'تحتاج لاعب ثاني على الأقل');
     if (r.status !== 'lobby' && r.status !== 'done') return fail(res, 'بدأ أصلاً');
     r.status = 'countdown'; r.startAt = now() + 4000; r.finish = []; r.finishAt = 0;
-    for (const pk of Object.keys(r.players)) { const pl = r.players[pk]; pl.fin = false; pl.t = 0; pl.pr = 0; }
+    for (const pk of Object.keys(r.players)) { const pl = r.players[pk]; pl.fin = false; pl.t = 0; pl.pr = 0; pl.hp = 100; pl.dn = 0; }
+    r.ev = []; r.evid = 0;
+    if (r.mode === 'duel') { for (const pk of Object.keys(r.players)) { const pl = r.players[pk]; pl.x = 0; pl.y = 0; pl.z = pk === r.host ? -7 : 7; pl.f = pk === r.host ? 0 : Math.PI; } }
     return send(res, 200, { ok: true });
   }
   if (p === '/room/reset') {
     const r = myRoom(); if (!r || r.host !== k) return fail(res, 'بس صاحب الغرفة');
-    if (r.status === 'done' || r.status === 'lobby') { r.status = 'lobby'; r.finish = []; for (const pk of Object.keys(r.players)) { r.players[pk].fin = false; r.players[pk].pr = 0; } }
+    if (r.status === 'done' || r.status === 'lobby') { r.status = 'lobby'; r.finish = []; for (const pk of Object.keys(r.players)) { r.players[pk].fin = false; r.players[pk].pr = 0; r.players[pk].hp = 100; r.players[pk].dn = 0; } }
     return send(res, 200, { ok: true });
+  }
+  if (p === '/room/ev' || p === '/room/dead') {
+    const r = myRoom(); if (!r) return fail(res, 'ما انت في غرفة', 404);
+    const pl = r.players[k]; pl.seen = now(); roomClean(r);
+    if (p === '/room/ev' && r.status === 'race' && Array.isArray(d.ev)) {
+      for (const e of d.ev.slice(0, 8)) {
+        if (!e || typeof e !== 'object') continue;
+        const o = { id: ++r.evid, from: u.name, k: String(e.k || '').slice(0, 6) };
+        for (const f of ['w', 'x', 'z', 'f', 'tx', 'tz', 'd', 'kx', 'kz']) if (e[f] !== undefined) o[f] = Math.round((+e[f] || 0) * 100) / 100;
+        r.ev.push(o);
+      }
+      if (r.ev.length > 300) r.ev = r.ev.slice(-200);
+    }
+    if (p === '/room/dead' && r.mode === 'duel' && r.status === 'race' && !r.finish.length) {
+      const other = Object.keys(r.players).find(x => x !== k);
+      r.finish = other ? [{ k: other, t: Math.max(0, Math.min(3600, +d.t || 0)) }, { k, t: Math.max(0, Math.min(3600, +d.t || 0)) }] : [{ k, t: 0 }];
+      for (const x of Object.keys(r.players)) r.players[x].fin = true;
+      pl.hp = 0; r.status = 'done';
+    }
+    if (!roomClean(r)) return fail(res, 'الغرفة انتهت', 404);
+    return send(res, 200, roomState(r, k, false, d.since));
   }
   if (p === '/room/state' || p === '/room/pos' || p === '/room/finish') {
     const r = myRoom();
     if (!r) return fail(res, 'ما انت في غرفة', 404);
     const pl = r.players[k]; pl.seen = now(); roomClean(r);
-    if (p === '/room/pos' && r.status === 'race') {
+    if (p === '/room/pos' && (r.status === 'race' || (r.status === 'done' && pl.dn))) {
       pl.x = +d.x || 0; pl.y = +d.y || 0; pl.z = +d.z || 0; pl.f = +d.f || 0; pl.pr = Math.max(0, Math.min(1, +d.pr || 0));
-      pl.s = d.s | 0; pl.ac = d.ac | 0; pl.mv = +d.mv || 0; pl.air = d.air ? 1 : 0;
+      pl.s = d.s | 0; pl.ac = d.ac | 0; pl.d = d.d | 0; pl.dn = d.dn ? 1 : 0; if (d.hp !== undefined) pl.hp = Math.max(0, Math.min(100, +d.hp || 0)); pl.wp = d.wp | 0; pl.mv = +d.mv || 0; pl.air = d.air ? 1 : 0; pl.vx = +d.vx || 0; pl.vz = +d.vz || 0;
     }
     if (p === '/room/state') { pl.s = d.s === undefined ? pl.s : +d.s; }
+    if (p === '/room/state' && url.searchParams.get('d') !== null) pl.d = +url.searchParams.get('d') | 0;
     if (p === '/room/finish' && r.status === 'race' && !pl.fin) {
       pl.fin = true; pl.t = Math.max(0, Math.min(3600, +d.t || 0)); pl.pr = 1;
       if (!r.finish.length) r.finishAt = now();
       r.finish.push({ k, t: pl.t });
     }
     if (!roomClean(r)) return fail(res, 'الغرفة انتهت', 404);
-    return send(res, 200, roomState(r, k, url.searchParams.get('av') === '1'));
+    return send(res, 200, roomState(r, k, url.searchParams.get('av') === '1', d.since !== undefined ? d.since : url.searchParams.get('since')));
   }
   return fail(res, 'not found', 404);
 }
