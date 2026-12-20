@@ -199,6 +199,7 @@ function handle(req, res, body) {
     for (const pk of Object.keys(r.players)) { const pl = r.players[pk]; pl.fin = false; pl.t = 0; pl.pr = 0; pl.hp = 100; pl.dn = 0; }
     r.ev = []; r.evid = 0;
     if (r.mode === 'duel') { for (const pk of Object.keys(r.players)) { const pl = r.players[pk]; pl.x = 0; pl.y = 0; pl.z = pk === r.host ? -7 : 7; pl.f = pk === r.host ? 0 : Math.PI; } }
+    else { const ks2 = Object.keys(r.players); ks2.forEach((pk, i) => { const pl = r.players[pk]; pl.x = (i - (ks2.length - 1) / 2) * 1.5; pl.y = 0; pl.z = 0; pl.f = Math.PI; }); }
     return send(res, 200, { ok: true });
   }
   if (p === '/room/reset') {
